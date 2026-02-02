@@ -29,18 +29,138 @@ A Chaterm egy Electron-alapú AI-vezérelt terminál eszköz, amely SSH kapcsola
 
 | Kategória | Súlyosság | Állapot |
 |-----------|-----------|---------|
+| **Jelszavak plaintext tárolása** | **KRITIKUS** | Problémás |
 | webSecurity kikapcsolva | **KRITIKUS** | Problémás |
 | sandbox kikapcsolva | **KRITIKUS** | Problémás |
+| **Export plaintext jelszavakkal** | **MAGAS** | Problémás |
 | v-html használat DOMPurify nélkül | **MAGAS** | Részben kezelt |
 | Érzékeny adatok naplózása | **KÖZEPES** | Problémás |
 | Command injection kockázatok | **KÖZEPES** | Részben kezelt |
-| Titkosítási kulcskezelés | **KÖZEPES** | Implementált |
+| Titkosítási kulcskezelés | **KÖZEPES** | Részben implementált |
 
 ---
 
 ## Kritikus Biztonsági Problémák
 
-### KRITIKUS-001: webSecurity kikapcsolva
+### KRITIKUS-001: Jelszavak Plaintext Tárolása az Adatbázisban
+
+**Fájlok:**
+- `src/main/storage/db/chaterm/assets.mutations.ts`
+- `src/renderer/src/assets/db/db_chaterm.js`
+
+**Probléma:** Az SSH jelszavak és egyéb érzékeny adatok (például SSH privát kulcsok passphrase-ei) **titkosítatlanul, plaintext formában** vannak tárolva a helyi SQLite adatbázisban.
+
+**Adatbázis séma (plaintext mezők):**
+
+```sql
+CREATE TABLE IF NOT EXISTS t_assets (
+  -- ...
+  password TEXT,                    -- <-- PLAINTEXT JELSZÓ
+  -- ...
+);
+
+CREATE TABLE IF NOT EXISTS t_asset_chains (
+  -- ...
+  chain_private_key TEXT,           -- <-- PLAINTEXT PRIVÁT KULCS
+  passphrase TEXT,                  -- <-- PLAINTEXT PASSPHRASE
+  -- ...
+);
+```
+
+**Kód példa a plaintext tárolásra:**
+
+```typescript
+// src/main/storage/db/chaterm/assets.mutations.ts:174-182
+const result = insertStmt.run(
+  form.label || form.ip,
+  form.ip,
+  uuid,
+  form.auth_type,
+  form.port,
+  form.username,
+  form.password,        // <-- PLAINTEXT, nincs titkosítva
+  form.keyChain,
+  // ...
+)
+```
+
+**Jelenlegi Titkosítás Hiányossága:**
+
+A titkosítás **CSAK** a felhő szinkronizáláskor történik meg (`data_cipher_text` mező), a helyi adatbázisban a jelszavak továbbra is plaintext-ként maradnak:
+
+```typescript
+// src/main/storage/data_sync/core/SyncEngine.ts:468-477
+if (tableName === 't_assets_sync') {
+  const sensitive: any = {}
+  if (record.password !== undefined) sensitive.password = record.password
+  // ... titkosítás CSAK a felhő feltöltéskor
+  const combined = await encryptPayload(sensitive, service)
+  return { ...rest, data_cipher_text: combined }
+}
+```
+
+**Kockázatok:**
+- A helyi adatbázis fájl (`chaterm_data.db`) könnyen olvasható bármilyen SQLite eszközzel
+- Ha a felhasználó számítógépét megszerzi valaki, az összes jelszó azonnal látható
+- Az adatbázis fájl nem titkosított, nincs jelszóval védve
+- Backup/másolás esetén a jelszavak nyíltan átvihetők
+
+**Érintett Adatok:**
+| Tábla | Mező | Típus |
+|-------|------|-------|
+| `t_assets` | `password` | SSH jelszó |
+| `t_asset_chains` | `chain_private_key` | SSH privát kulcs |
+| `t_asset_chains` | `passphrase` | Privát kulcs jelszava |
+
+---
+
+### KRITIKUS-002: Export Plaintext Jelszavakkal
+
+**Fájl:** `src/renderer/src/views/components/LeftTab/config/assetConfig.vue:465-517`
+
+**Probléma:** Az asset export funkció a jelszavakat **plaintext formában** exportálja JSON fájlba.
+
+```typescript
+// src/renderer/src/views/components/LeftTab/config/assetConfig.vue:475-487
+allAssets.push({
+  username: node.username,
+  password: node.password || '',      // <-- PLAINTEXT EXPORT
+  ip: node.ip,
+  label: node.label || node.title,
+  group_name: node.group_name,
+  auth_type: node.auth_type || 'password',
+  keyChain: node.key_chain_id,
+  port: node.port || 22,
+  asset_type: node.asset_type || 'person',
+  needProxy: node.needProxy || false,
+  proxyName: node.proxyName || ''
+})
+```
+
+**Exportált fájl példa (plaintext jelszóval):**
+
+```json
+[
+  {
+    "username": "admin",
+    "password": "titkos_jelszo_123",    // <-- LÁTHATÓ JELSZÓ!
+    "ip": "192.168.1.100",
+    "label": "Production Server",
+    "auth_type": "password",
+    "port": 22
+  }
+]
+```
+
+**Kockázatok:**
+- Az exportált JSON fájl bárki számára olvasható
+- Email-ben, chat-ben küldött export fájlok jelszó kiszivárgást okozhatnak
+- Backup-ban tárolt export fájlok biztonsági kockázatot jelentenek
+- Verziókezelőbe véletlenül feltöltött export fájlok publikusan elérhetővé válhatnak
+
+---
+
+### KRITIKUS-003: webSecurity kikapcsolva
 
 **Fájl:** `src/main/windowManager.ts:37`
 
@@ -66,7 +186,7 @@ webPreferences: {
 
 ---
 
-### KRITIKUS-002: Sandbox kikapcsolva
+### KRITIKUS-004: Sandbox kikapcsolva
 
 **Fájl:** `src/main/windowManager.ts:34`
 
@@ -429,18 +549,100 @@ console.log('Final configuration:', {
 
 | # | Probléma | Súlyosság | Fájl | Ajánlás |
 |---|----------|-----------|------|---------|
-| 1 | `webSecurity: false` | **KRITIKUS** | `windowManager.ts:37` | Kapcsolja be és használjon protokoll handlert |
-| 2 | `sandbox: false` | **KRITIKUS** | `windowManager.ts:34` | Kapcsolja be a sandbox módot |
-| 3 | v-html DOMPurify nélkül | **MAGAS** | `markdownRenderer.vue` | Használjon DOMPurify-t |
-| 4 | Gyenge URL validáció | **MAGAS** | `windowManager.ts:82` | Implementáljon whitelist alapú validációt |
-| 5 | `any` típus használata | **KÖZEPES** | Több fájl | Használjon megfelelő típusokat |
-| 6 | Érzékeny adat naplózás | **KÖZEPES** | Több fájl | Távolítsa el vagy maszkolja |
-| 7 | Túl nagy preload script | **KÖZEPES** | `preload/index.ts` | Bontsa kisebb modulokra |
-| 8 | `shell: true` spawn-nál | **KÖZEPES** | `sshHandle.ts` | Kerülje vagy validálja a bemenetet |
+| 1 | **Jelszavak plaintext tárolása** | **KRITIKUS** | `assets.mutations.ts` | Titkosítsa a jelszavakat mentés előtt |
+| 2 | **Export plaintext jelszavakkal** | **KRITIKUS** | `assetConfig.vue:465` | Ne exportáljon jelszavakat vagy titkosítsa |
+| 3 | `webSecurity: false` | **KRITIKUS** | `windowManager.ts:37` | Kapcsolja be és használjon protokoll handlert |
+| 4 | `sandbox: false` | **KRITIKUS** | `windowManager.ts:34` | Kapcsolja be a sandbox módot |
+| 5 | v-html DOMPurify nélkül | **MAGAS** | `markdownRenderer.vue` | Használjon DOMPurify-t |
+| 6 | Gyenge URL validáció | **MAGAS** | `windowManager.ts:82` | Implementáljon whitelist alapú validációt |
+| 7 | `any` típus használata | **KÖZEPES** | Több fájl | Használjon megfelelő típusokat |
+| 8 | Érzékeny adat naplózás | **KÖZEPES** | Több fájl | Távolítsa el vagy maszkolja |
+| 9 | Túl nagy preload script | **KÖZEPES** | `preload/index.ts` | Bontsa kisebb modulokra |
+| 10 | `shell: true` spawn-nál | **KÖZEPES** | `sshHandle.ts` | Kerülje vagy validálja a bemenetet |
 
 ---
 
-### ANTI-PATTERN #1: webSecurity Kikapcsolás
+### ANTI-PATTERN #1: Jelszavak Plaintext Tárolása
+
+**Helyszínek:**
+- `src/main/storage/db/chaterm/assets.mutations.ts`
+- `src/renderer/src/assets/db/db_chaterm.js`
+
+```typescript
+// ❌ ROSSZ GYAKORLAT - Plaintext jelszó tárolás
+const result = insertStmt.run(
+  form.label,
+  form.ip,
+  uuid,
+  form.auth_type,
+  form.port,
+  form.username,
+  form.password,        // <-- TITKOSÍTATLAN!
+  form.keyChain,
+  // ...
+)
+```
+
+**Megoldás:**
+```typescript
+// ✓ JÓ GYAKORLAT - Titkosított jelszó tárolás
+import { encrypt, decrypt } from './crypto-utils'
+
+// Mentéskor titkosítás
+const encryptedPassword = await encrypt(form.password)
+const result = insertStmt.run(
+  // ...
+  encryptedPassword,    // <-- TITKOSÍTOTT
+  // ...
+)
+
+// Olvasáskor visszafejtés
+const asset = stmt.get(uuid)
+asset.password = await decrypt(asset.password)
+```
+
+**Ajánlott titkosítási megközelítés:**
+1. **Electron safeStorage API** használata (platform-specifikus kulcstároló)
+2. **AES-256-GCM** titkosítás egy felhasználó-specifikus kulccsal
+3. A kulcs származtatása a felhasználó jelszavából (PBKDF2/Argon2)
+
+---
+
+### ANTI-PATTERN #2: Export Plaintext Jelszavakkal
+
+**Helyszín:** `src/renderer/src/views/components/LeftTab/config/assetConfig.vue:465-517`
+
+```typescript
+// ❌ ROSSZ GYAKORLAT - Jelszó export
+allAssets.push({
+  username: node.username,
+  password: node.password || '',  // <-- PLAINTEXT EXPORT!
+  // ...
+})
+```
+
+**Megoldás 1 - Jelszó kihagyása:**
+```typescript
+// ✓ JÓ GYAKORLAT - Ne exportáljon jelszót
+allAssets.push({
+  username: node.username,
+  // password nem exportálva
+  passwordHint: '***',  // Jelezze, hogy van jelszó
+  // ...
+})
+```
+
+**Megoldás 2 - Titkosított export:**
+```typescript
+// ✓ JÓ GYAKORLAT - Titkosított export jelszóval védve
+const exportPassword = await promptForExportPassword()
+const encryptedData = await encryptWithPassword(allAssets, exportPassword)
+downloadFile(encryptedData, 'chaterm-assets-encrypted.enc')
+```
+
+---
+
+### ANTI-PATTERN #3: webSecurity Kikapcsolás
 
 **Helyszín:** `src/main/windowManager.ts:37`
 
@@ -465,7 +667,7 @@ webPreferences: {
 
 ---
 
-### ANTI-PATTERN #2: Sandbox Kikapcsolás
+### ANTI-PATTERN #4: Sandbox Kikapcsolás
 
 **Helyszín:** `src/main/windowManager.ts:34`
 
@@ -487,7 +689,7 @@ webPreferences: {
 
 ---
 
-### ANTI-PATTERN #3: v-html DOMPurify Nélkül
+### ANTI-PATTERN #5: v-html DOMPurify Nélkül
 
 **Helyszín:** `src/renderer/src/views/components/AiTab/components/format/markdownRenderer.vue`
 
@@ -512,7 +714,7 @@ const sanitizedHtml = computed(() => {
 
 ---
 
-### ANTI-PATTERN #4: Gyenge URL Validáció
+### ANTI-PATTERN #6: Gyenge URL Validáció
 
 **Helyszín:** `src/main/windowManager.ts:80-86`
 
@@ -541,7 +743,7 @@ return { action: 'deny' }
 
 ---
 
-### ANTI-PATTERN #5: 'any' Típus Használata Biztonsági Kódban
+### ANTI-PATTERN #7: 'any' Típus Használata Biztonsági Kódban
 
 **Helyszínek:**
 - `src/main/storage/data_sync/envelope_encryption/service.ts`
@@ -573,7 +775,7 @@ interface ReusableConnection {
 
 ---
 
-### ANTI-PATTERN #6: Érzékeny Adatok Naplózása
+### ANTI-PATTERN #8: Érzékeny Adatok Naplózása
 
 **Helyszínek:**
 - `src/main/ssh/jumpserver/interaction.ts:17`
@@ -602,7 +804,7 @@ logger.info('Authentication attempt', {
 
 ---
 
-### ANTI-PATTERN #7: Túl Nagy Preload Script
+### ANTI-PATTERN #9: Túl Nagy Preload Script
 
 **Helyszín:** `src/preload/index.ts` (41.4 KB)
 
@@ -638,7 +840,7 @@ contextBridge.exposeInMainWorld('chaterm', {
 
 ---
 
-### ANTI-PATTERN #8: shell: true Spawn Használat
+### ANTI-PATTERN #10: shell: true Spawn Használat
 
 **Helyszín:** `src/main/ssh/sshHandle.ts:445`
 
@@ -662,15 +864,35 @@ proc = spawn(args[0], args.slice(1), { cwd, env, windowsHide: true })
 
 ### Azonnali Teendők (P0 - Kritikus)
 
-1. **webSecurity Engedélyezése**
+1. **Jelszavak Titkosítása a Helyi Adatbázisban**
+   - Implementáljon AES-256-GCM titkosítást a jelszavakhoz
+   - Használja az Electron `safeStorage` API-t a titkosítási kulcs biztonságos tárolásához
+   - Titkosítsa a `t_assets.password`, `t_asset_chains.chain_private_key` és `t_asset_chains.passphrase` mezőket
+   - Példa implementáció:
+     ```typescript
+     import { safeStorage } from 'electron'
+     
+     // Titkosítás
+     const encrypted = safeStorage.encryptString(password)
+     
+     // Visszafejtés
+     const decrypted = safeStorage.decryptString(encrypted)
+     ```
+
+2. **Export Jelszó Védelem**
+   - Az export funkció ne exportáljon jelszavakat plaintext-ben
+   - Implementáljon titkosított export opciót jelszó védelemmel
+   - Vagy hagyja ki a jelszavakat az exportból és kérjen újbóli bevitelt importáláskor
+
+3. **webSecurity Engedélyezése**
    - Módosítsa a `windowManager.ts` fájlt
    - Implementáljon biztonságos protocol handlert a helyi fájlokhoz
 
-2. **Sandbox Engedélyezése**
+4. **Sandbox Engedélyezése**
    - Kapcsolja be a sandbox módot
    - Migrálja a közvetlen fájlrendszer műveleteket IPC-re
 
-3. **DOMPurify Implementálása**
+5. **DOMPurify Implementálása**
    - Adjon hozzá DOMPurify-t minden v-html használathoz
    - Különösen a `markdownRenderer.vue` fájlban
 
@@ -713,6 +935,11 @@ proc = spawn(args[0], args.slice(1), { cwd, env, windowsHide: true })
 
 ---
 
-**Dokumentum verzió:** 1.0  
+**Dokumentum verzió:** 1.1  
 **Utolsó frissítés:** 2026-02-02  
 **Szerző:** Security Analysis Agent
+
+### Változásnapló
+
+- **v1.1** (2026-02-02): Hozzáadva a jelszó plaintext tárolás és export problémák részletes elemzése
+- **v1.0** (2026-02-02): Kezdeti biztonsági elemzés
